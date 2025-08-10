@@ -98,3 +98,103 @@
     (ok true)
   )
 )
+
+;; Enhanced Price Validation
+(define-private (validate-price (price uint))
+  (begin
+    (asserts! (> price u0) ERR-ZERO-AMOUNT)
+    (asserts! (>= price MIN-BTC-PRICE) ERR-PRICE-OUT-OF-RANGE)
+    (asserts! (<= price MAX-BTC-PRICE) ERR-PRICE-OUT-OF-RANGE)
+    (ok true)
+  )
+)
+
+;; Safe Addition with Overflow Check
+(define-private (safe-add
+    (a uint)
+    (b uint)
+  )
+  (let ((result (+ a b)))
+    (asserts! (>= result a) ERR-AMOUNT-OVERFLOW)
+    (asserts! (>= result b) ERR-AMOUNT-OVERFLOW)
+    (ok result)
+  )
+)
+
+;; Safe Multiplication with Overflow Check
+(define-private (safe-multiply
+    (a uint)
+    (b uint)
+  )
+  (if (is-eq a u0)
+    (ok u0)
+    (let ((result (* a b)))
+      (asserts! (is-eq (/ result a) b) ERR-AMOUNT-OVERFLOW)
+      (ok result)
+    )
+  )
+)
+
+;; Administrative Authorization Check
+(define-private (check-authorization)
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT-OWNER) ERR-NOT-AUTHORIZED)
+    (ok true)
+  )
+)
+
+;; Protocol Status Verification
+(define-private (check-protocol-active)
+  (begin
+    (asserts! (not (var-get protocol-paused)) ERR-NOT-AUTHORIZED)
+    (ok true)
+  )
+)
+
+;; PUBLIC READ-ONLY INTERFACE
+
+;; Retrieve Complete Loan Information
+(define-read-only (get-loan (user principal))
+  (map-get? loans { user: user })
+)
+
+;; Get User Collateral Balance
+(define-read-only (get-collateral-balance (user principal))
+  (default-to u0 (map-get? collateral-balances { user: user }))
+)
+
+;; Get User Borrowed Balance
+(define-read-only (get-borrow-balance (user principal))
+  (default-to u0 (map-get? borrow-balances { user: user }))
+)
+
+;; Calculate Real-time Collateral Ratio with Safe Math
+(define-read-only (get-current-collateral-ratio (user principal))
+  (let ((loan (get-loan user)))
+    (match loan
+      loan-data (let (
+          (collateral-amount (get collateral-amount loan-data))
+          (borrowed-amount (get borrowed-amount loan-data))
+          (btc-price (var-get btc-price-in-cents))
+        )
+        (if (is-eq borrowed-amount u0)
+          (ok u0)
+          (match (safe-multiply collateral-amount btc-price)
+            collateral-value-result (match (safe-multiply borrowed-amount u100)
+              borrowed-value-result (match (safe-multiply collateral-value-result u100)
+                final-collateral-result (ok (/ final-collateral-result borrowed-value-result))
+                err-overflow
+                ERR-AMOUNT-OVERFLOW
+              )
+              err-overflow
+              ERR-AMOUNT-OVERFLOW
+            )
+            err-overflow
+            ERR-AMOUNT-OVERFLOW
+          )
+        )
+      )
+      (err u0)
+    )
+  )
+)
