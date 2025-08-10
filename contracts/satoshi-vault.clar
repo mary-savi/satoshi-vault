@@ -301,3 +301,110 @@
     )
   )
 )
+
+;; Process Loan Repayment with Safe Math
+(define-public (repay-loan (amount uint))
+  (begin
+    (try! (check-protocol-active))
+    (try! (validate-amount amount))
+
+    (let (
+        (loan (unwrap! (get-loan tx-sender) ERR-LOAN-NOT-FOUND))
+        (current-borrowed (get borrowed-amount loan))
+      )
+      (asserts! (<= amount current-borrowed) ERR-INVALID-AMOUNT)
+
+      (let (
+          (blocks-elapsed (- stacks-block-height (get last-update loan)))
+          (interest-rate (get interest-rate loan))
+        )
+        ;; Safe interest calculation: (borrowed * rate * blocks) / (100 * 144 * 365)
+        (let (
+            (interest-numerator (try! (safe-multiply current-borrowed interest-rate)))
+            (interest-numerator-2 (try! (safe-multiply interest-numerator blocks-elapsed)))
+            (interest-denominator (* u100 (* u144 u365)))
+            (interest-amount (/ interest-numerator-2 interest-denominator))
+            (total-due (try! (safe-add amount interest-amount)))
+          )
+          (try! (stx-transfer? total-due tx-sender (as-contract tx-sender)))
+
+          ;; Update loan state based on repayment type
+          (if (is-eq amount current-borrowed)
+            ;; Full repayment - close loan
+            (begin
+              (map-delete loans { user: tx-sender })
+              (map-delete borrow-balances { user: tx-sender })
+            )
+            ;; Partial repayment - update loan
+            (begin
+              (map-set loans { user: tx-sender } {
+                collateral-amount: (get collateral-amount loan),
+                borrowed-amount: (- current-borrowed amount),
+                last-update: stacks-block-height,
+                interest-rate: (get interest-rate loan),
+              })
+              (map-set borrow-balances { user: tx-sender }
+                (- (get-borrow-balance tx-sender) amount)
+              )
+            )
+          )
+
+          (var-set total-loans (- (var-get total-loans) amount))
+          (ok true)
+        )
+      )
+    )
+  )
+)
+
+;; Execute Automated Liquidation with Safe Math
+(define-public (liquidate (user principal))
+  (begin
+    (try! (check-protocol-active))
+
+    (let (
+        (loan (unwrap! (get-loan user) ERR-LOAN-NOT-FOUND))
+        (collateral-ratio (unwrap! (get-current-collateral-ratio user) ERR-LOAN-NOT-FOUND))
+      )
+      (asserts! (is-price-valid) ERR-PRICE-EXPIRED)
+      (asserts! (< collateral-ratio LIQUIDATION-THRESHOLD)
+        ERR-INVALID-LIQUIDATION
+      )
+
+      (let (
+          (collateral-amount (get collateral-amount loan))
+          (borrowed-amount (get borrowed-amount loan))
+          (penalty-amount (try! (safe-multiply borrowed-amount LIQUIDATION-PENALTY)))
+          (penalty-scaled (/ penalty-amount u100))
+          (liquidation-value (try! (safe-add borrowed-amount penalty-scaled)))
+        )
+        (asserts! (<= liquidation-value collateral-amount)
+          ERR-INSUFFICIENT-BALANCE
+        )
+
+        (let ((remaining-collateral (- collateral-amount liquidation-value)))
+          (try! (as-contract (stx-transfer? liquidation-value (as-contract tx-sender) tx-sender)))
+
+          ;; Clean up loan records
+          (map-delete loans { user: user })
+          (map-delete borrow-balances { user: user })
+          (map-set collateral-balances { user: user } u0)
+
+          ;; Update protocol metrics
+          (var-set total-loans (- (var-get total-loans) borrowed-amount))
+          (var-set total-collateral
+            (- (var-get total-collateral) collateral-amount)
+          )
+
+          ;; Return excess collateral to original borrower
+          (if (> remaining-collateral u0)
+            (try! (as-contract (stx-transfer? remaining-collateral (as-contract tx-sender) user)))
+            true
+          )
+
+          (ok true)
+        )
+      )
+    )
+  )
+)
