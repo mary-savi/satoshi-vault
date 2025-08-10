@@ -408,3 +408,49 @@
     )
   )
 )
+
+;; Withdraw Collateral (for users without active loans)
+(define-public (withdraw-collateral (amount uint))
+  (begin
+    (try! (check-protocol-active))
+    (try! (validate-amount amount))
+
+    (let (
+        (current-collateral (get-collateral-balance tx-sender))
+        (loan (get-loan tx-sender))
+      )
+      (asserts! (is-none loan) ERR-LOAN-EXISTS)
+      (asserts! (<= amount current-collateral) ERR-INSUFFICIENT-BALANCE)
+
+      (try! (as-contract (stx-transfer? amount (as-contract tx-sender) tx-sender)))
+
+      (map-set collateral-balances { user: tx-sender }
+        (- current-collateral amount)
+      )
+
+      (var-set total-collateral (- (var-get total-collateral) amount))
+      (ok true)
+    )
+  )
+)
+
+;; GOVERNANCE & ADMINISTRATION
+
+;; Update Protocol Fee Structure
+(define-public (update-protocol-fee (new-fee uint))
+  (begin
+    (try! (check-authorization))
+    (asserts! (<= new-fee MAX-FEE-PERCENTAGE) ERR-EXCEED-MAX-FEE)
+    (var-set protocol-fee-percentage new-fee)
+    (ok true)
+  )
+)
+
+;; Emergency Protocol Control
+(define-public (toggle-protocol-pause)
+  (begin
+    (try! (check-authorization))
+    (var-set protocol-paused (not (var-get protocol-paused)))
+    (ok true)
+  )
+)
