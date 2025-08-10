@@ -198,3 +198,106 @@
     )
   )
 )
+
+;; Oracle Price Freshness Validator
+(define-read-only (is-price-valid)
+  (< (- stacks-block-height (var-get last-price-update)) PRICE-VALIDITY-PERIOD)
+)
+
+;; Protocol Analytics Dashboard
+(define-read-only (get-protocol-stats)
+  {
+    total-loans: (var-get total-loans),
+    total-collateral: (var-get total-collateral),
+    current-fee: (var-get protocol-fee-percentage),
+    is-paused: (var-get protocol-paused),
+    current-btc-price: (var-get btc-price-in-cents),
+    price-last-updated: (var-get last-price-update),
+  }
+)
+
+;; ORACLE PRICE MANAGEMENT
+
+;; Update BTC Price Feed with Enhanced Validation
+(define-public (update-btc-price (new-price-in-cents uint))
+  (begin
+    (try! (check-authorization))
+    (try! (validate-price new-price-in-cents))
+    (var-set btc-price-in-cents new-price-in-cents)
+    (var-set last-price-update stacks-block-height)
+    (ok true)
+  )
+)
+
+;; CORE LENDING OPERATIONS
+
+;; Deposit Collateral Assets with Enhanced Validation
+(define-public (deposit-collateral (amount uint))
+  (begin
+    (try! (check-protocol-active))
+    (try! (validate-amount amount))
+
+    (let ((current-collateral (get-collateral-balance tx-sender)))
+      ;; Check that adding amount won't exceed maximum
+      (asserts! (<= amount MAX-COLLATERAL-AMOUNT) ERR-EXCEEDS-MAX-COLLATERAL)
+      (let ((new-balance (try! (safe-add current-collateral amount))))
+        (asserts! (<= new-balance MAX-COLLATERAL-AMOUNT)
+          ERR-EXCEEDS-MAX-COLLATERAL
+        )
+
+        (try! (stx-transfer? amount tx-sender (as-contract tx-sender)))
+
+        (map-set collateral-balances { user: tx-sender } new-balance)
+
+        (let ((new-total-collateral (try! (safe-add (var-get total-collateral) amount))))
+          (var-set total-collateral new-total-collateral)
+          (ok true)
+        )
+      )
+    )
+  )
+)
+
+;; Execute Collateralized Borrowing with Enhanced Safety
+(define-public (borrow (amount uint))
+  (begin
+    (try! (check-protocol-active))
+    (try! (validate-borrow-amount amount))
+
+    (let (
+        (current-collateral (get-collateral-balance tx-sender))
+        (current-loan (get-loan tx-sender))
+        (btc-price (var-get btc-price-in-cents))
+      )
+      (asserts! (is-price-valid) ERR-PRICE-EXPIRED)
+      (asserts! (is-none current-loan) ERR-LOAN-EXISTS)
+
+      ;; Safe collateral value calculation
+      (let ((collateral-value (try! (safe-multiply current-collateral btc-price))))
+        (let ((required-collateral (try! (safe-multiply amount MIN-COLLATERAL-RATIO))))
+          (let ((collateral-value-scaled (try! (safe-multiply collateral-value u100))))
+            (asserts! (>= collateral-value-scaled required-collateral)
+              ERR-BELOW-MIN-COLLATERAL
+            )
+
+            (map-set loans { user: tx-sender } {
+              collateral-amount: current-collateral,
+              borrowed-amount: amount,
+              last-update: stacks-block-height,
+              interest-rate: u5, ;; 5% APR baseline rate
+            })
+
+            (let ((new-borrow-balance (try! (safe-add (get-borrow-balance tx-sender) amount))))
+              (map-set borrow-balances { user: tx-sender } new-borrow-balance)
+
+              (let ((new-total-loans (try! (safe-add (var-get total-loans) amount))))
+                (var-set total-loans new-total-loans)
+                (ok true)
+              )
+            )
+          )
+        )
+      )
+    )
+  )
+)
